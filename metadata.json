@@ -1,0 +1,6 @@
+{
+  "name": "Fallend Survival Stars Squad",
+  "description": "Sequential bug and task tracking workflow for Fallend Survival Stars Squad, synchronized bi-directionally with Google Sheets across Design, Art, UIUX, Back-end, and Unity teams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,58 @@
+{
+  "entities": {
+    "BugTask": {
+      "title": "BugTask",
+      "description": "Represents a tracked bug or task in the sequential pipeline",
+      "type": "object",
+      "properties": {
+        "bugId": { "type": "string" },
+        "description": { "type": "string" },
+        "reportedDate": { "type": "string" },
+        "globalStatus": { "type": "string", "enum": ["Open", "In Progress", "Completed"] },
+        "currentStage": { "type": "string", "enum": ["Design", "Art", "UI/UX", "Back-end", "Unity", "Ready for Release"] },
+        "priority": { "type": "string", "enum": ["Low", "Medium", "High", "Critical"] }
+      },
+      "required": ["bugId", "description", "globalStatus", "currentStage"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "System audit trail entry for bug lifecycle updates",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "bugId": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "action": { "type": "string" },
+        "performedBy": { "type": "string" },
+        "details": { "type": "string" }
+      },
+      "required": ["id", "bugId", "timestamp", "action", "details"]
+    },
+    "ConnectedSheet": {
+      "title": "ConnectedSheet",
+      "description": "Metadata for connected Google Sheet master database",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "url": { "type": "string" },
+        "lastSynced": { "type": "string" }
+      },
+      "required": ["id", "name"]
+    }
+  },
+  "firestore": {
+    "/tasks/{bugId}": {
+      "schema": "BugTask",
+      "description": "Collection of tracked bug tasks"
+    },
+    "/auditLogs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Audit trail log entries"
+    },
+    "/settings/connectedSheet": {
+      "schema": "ConnectedSheet",
+      "description": "Global connected Google Sheet information"
+    }
+  }
+}
