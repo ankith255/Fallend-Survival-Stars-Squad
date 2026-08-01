@@ -334,6 +334,7 @@ export default function App() {
       <BackupStatusModal
         isOpen={isBackupModalOpen}
         onClose={() => setIsBackupModalOpen(false)}
+        onSync={fetchTasks}
       />
 
       <TaskDetailModal

@@ -319,3 +319,15 @@ export async function triggerBackup(): Promise<{ success: boolean; backup: Backu
   return data;
 }
 
+export async function importTasksBulk(tasks: Partial<BugTask>[]): Promise<{ success: boolean; count: number }> {
+  const res = await authFetch('/api/tasks/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tasks }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data.error || 'Bulk task import failed');
+  return data;
+}
+
+

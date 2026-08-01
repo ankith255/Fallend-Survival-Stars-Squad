@@ -357,155 +357,123 @@ export const TeamKanbanBoard: React.FC<TeamKanbanBoardProps> = ({
         </div>
       </div>
 
-      {/* DEDICATED IN-TEAM SEARCH & FILTER TOOLBAR */}
-      <div className="bg-slate-900/95 backdrop-blur-md text-slate-100 p-2.5 sm:p-3 rounded-xl border border-slate-800 shadow-xl space-y-2.5 sticky top-[var(--header-height,112px)] z-30">
+      {/* DEDICATED IN-TEAM SEARCH & FILTER TOOLBAR (SINGLE HORIZONTAL LINE) */}
+      <div className="bg-slate-900/95 backdrop-blur-md text-slate-100 px-3 py-2 rounded-xl border border-slate-800 shadow-xl flex flex-wrap items-center justify-between gap-2 sticky top-[var(--header-height,112px)] z-30">
         
-        {/* Row 1: Search Bar + Assigned to Me + Reset Filters on the exact same line */}
-        <div className="flex items-center justify-between gap-2 sm:gap-3 w-full">
-          
-          {/* Main Search Input */}
-          <div className="relative flex-1 min-w-0">
-            <Search className="absolute left-3 top-2.5 h-4 w-4 text-indigo-400 pointer-events-none" />
-            <input
-              type="text"
-              value={localSearch}
-              onChange={handleSearchInputChange}
-              placeholder={`Search ${team} tasks by Bug #ID, keyword, assigned dev, notes, test type...`}
-              className="w-full bg-slate-950 text-slate-100 placeholder-slate-400 text-xs rounded-lg pl-9 pr-8 py-2 border border-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/30 focus:outline-none transition-all shadow-inner font-medium"
-            />
-            {localSearch && (
-              <button
-                onClick={() => {
-                  setLocalSearch('');
-                  if (onSearchChange) onSearchChange('');
-                  if (onClearSearch) onClearSearch();
-                }}
-                title="Clear text search"
-                className="absolute right-2 top-1.5 p-1 rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
-          </div>
+        {/* Search Input */}
+        <div className="relative flex-1 min-w-[200px] max-w-sm">
+          <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-indigo-400 pointer-events-none" />
+          <input
+            type="text"
+            value={localSearch}
+            onChange={handleSearchInputChange}
+            placeholder={`Search ${team} tasks...`}
+            className="w-full bg-slate-950 text-slate-100 placeholder-slate-400 text-xs rounded-lg pl-8 pr-7 py-1.5 border border-slate-700 focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/30 focus:outline-none transition-all shadow-inner font-medium"
+          />
+          {localSearch && (
+            <button
+              onClick={() => {
+                setLocalSearch('');
+                if (onSearchChange) onSearchChange('');
+                if (onClearSearch) onClearSearch();
+              }}
+              title="Clear text search"
+              className="absolute right-1.5 top-1 p-0.5 rounded-full text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
 
-          {/* Quick "Assigned to Me" Filter Toggle */}
+        {/* Filter Dropdowns (Inline Row) */}
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          
+          {/* Team Dev Filter */}
+          <select
+            value={selectedAssignee}
+            onChange={(e) => setSelectedAssignee(e.target.value)}
+            className="bg-slate-950 text-slate-200 text-xs rounded-lg border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none cursor-pointer"
+          >
+            <option value="ALL">Dev: All ({teamRoster.length})</option>
+            <option value="UNASSIGNED">Unassigned</option>
+            {teamRoster.map((member) => (
+              <option key={member} value={member}>
+                👤 {member}
+              </option>
+            ))}
+          </select>
+
+          {/* Item Type Filter */}
+          <select
+            value={selectedItemType}
+            onChange={(e) => setSelectedItemType(e.target.value)}
+            className="bg-slate-950 text-slate-200 text-xs rounded-lg border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none cursor-pointer"
+          >
+            <option value="ALL">Type: All</option>
+            <option value="Bug">Bug</option>
+            <option value="Feature">Feature</option>
+            <option value="Task">Task</option>
+            <option value="Improvement">Improvement</option>
+            <option value="Crash">Crash</option>
+          </select>
+
+          {/* Test Type Filter */}
+          <select
+            value={selectedTypeOfTest}
+            onChange={(e) => setSelectedTypeOfTest(e.target.value)}
+            className="bg-slate-950 text-slate-200 text-xs rounded-lg border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none cursor-pointer"
+          >
+            <option value="ALL">Test: All</option>
+            <option value="Functional">Functional</option>
+            <option value="UI/UX">UI/UX</option>
+            <option value="Performance">Performance</option>
+            <option value="Regression">Regression</option>
+            <option value="Smoke">Smoke</option>
+            <option value="Integration">Integration</option>
+          </select>
+
+          {/* Priority Filter */}
+          <select
+            value={selectedPriority}
+            onChange={(e) => setSelectedPriority(e.target.value)}
+            className="bg-slate-950 text-slate-200 text-xs rounded-lg border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none cursor-pointer"
+          >
+            <option value="ALL">Priority: All</option>
+            <option value="Critical">Critical</option>
+            <option value="High">High</option>
+            <option value="Medium">Medium</option>
+            <option value="Low">Low</option>
+          </select>
+        </div>
+
+        {/* Action Toggles (Assigned to Me & Reset) */}
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             onClick={() => setAssignedToMeOnly(!assignedToMeOnly)}
-            className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold transition-all border shrink-0 whitespace-nowrap ${
+            className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold transition-all border shrink-0 whitespace-nowrap cursor-pointer ${
               assignedToMeOnly
-                ? 'bg-indigo-600 text-white border-indigo-500 shadow-sm ring-2 ring-indigo-400/30'
+                ? 'bg-indigo-600 text-white border-indigo-500 shadow-xs ring-2 ring-indigo-400/30'
                 : 'bg-slate-800 hover:bg-slate-700 text-slate-300 border-slate-700 hover:text-white'
             }`}
             title="Filter tasks assigned to your active account"
           >
             <User className="h-3.5 w-3.5 text-indigo-300" />
-            <span className="hidden sm:inline">Assigned to Me</span>
-            <span className="sm:hidden">My Tasks</span>
+            <span>Assigned to Me</span>
             {assignedToMeOnly && (
-              <span className="ml-1 w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+              <span className="ml-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
             )}
           </button>
 
-          {/* Clear All Filters Button */}
           {activeFiltersCount > 0 && (
             <button
               onClick={handleClearAllFilters}
-              className="flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-lg text-xs font-bold bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 transition-colors shrink-0 whitespace-nowrap"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-bold bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 transition-colors shrink-0 whitespace-nowrap cursor-pointer"
               title="Reset all search queries and dropdown filters"
             >
               <RotateCcw className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Reset Filters</span>
-              <span className="bg-rose-950 px-1.5 py-0.5 rounded text-[10px] text-rose-200 border border-rose-800">
-                {activeFiltersCount}
-              </span>
+              <span>Reset ({activeFiltersCount})</span>
             </button>
           )}
-        </div>
-
-        {/* Secondary Filter Controls Grid */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-800/80 text-xs">
-          
-          {/* Assignee Filter Dropdown */}
-          <div className="flex flex-col space-y-1">
-            <label className="text-[10px] uppercase font-bold tracking-wider text-slate-400 flex items-center gap-1">
-              <User className="h-3 w-3 text-indigo-400" />
-              <span>Team Dev</span>
-            </label>
-            <select
-              value={selectedAssignee}
-              onChange={(e) => setSelectedAssignee(e.target.value)}
-              className="bg-slate-950 text-slate-200 text-xs rounded border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="ALL">All Devs ({teamRoster.length})</option>
-              <option value="UNASSIGNED">Unassigned Tasks</option>
-              {teamRoster.map((member) => (
-                <option key={member} value={member}>
-                  {member}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {/* Item Type Filter Dropdown */}
-          <div className="flex flex-col space-y-1">
-            <label className="text-[10px] uppercase font-bold tracking-wider text-slate-400 flex items-center gap-1">
-              <SlidersHorizontal className="h-3 w-3 text-indigo-400" />
-              <span>Item Type</span>
-            </label>
-            <select
-              value={selectedItemType}
-              onChange={(e) => setSelectedItemType(e.target.value)}
-              className="bg-slate-950 text-slate-200 text-xs rounded border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="ALL">All Types</option>
-              <option value="Bug">Bug</option>
-              <option value="Feature">Feature</option>
-              <option value="Task">Task</option>
-              <option value="Improvement">Improvement</option>
-              <option value="Crash">Crash</option>
-            </select>
-          </div>
-
-          {/* Test Type Filter Dropdown */}
-          <div className="flex flex-col space-y-1">
-            <label className="text-[10px] uppercase font-bold tracking-wider text-slate-400 flex items-center gap-1">
-              <Sparkles className="h-3 w-3 text-indigo-400" />
-              <span>Test Type</span>
-            </label>
-            <select
-              value={selectedTypeOfTest}
-              onChange={(e) => setSelectedTypeOfTest(e.target.value)}
-              className="bg-slate-950 text-slate-200 text-xs rounded border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="ALL">All Test Types</option>
-              <option value="Functional">Functional</option>
-              <option value="UI/UX">UI/UX</option>
-              <option value="Performance">Performance</option>
-              <option value="Regression">Regression</option>
-              <option value="Smoke">Smoke</option>
-              <option value="Integration">Integration</option>
-            </select>
-          </div>
-
-          {/* Priority Filter Dropdown */}
-          <div className="flex flex-col space-y-1">
-            <label className="text-[10px] uppercase font-bold tracking-wider text-slate-400 flex items-center gap-1">
-              <AlertCircle className="h-3 w-3 text-indigo-400" />
-              <span>Priority</span>
-            </label>
-            <select
-              value={selectedPriority}
-              onChange={(e) => setSelectedPriority(e.target.value)}
-              className="bg-slate-950 text-slate-200 text-xs rounded border border-slate-700 px-2 py-1.5 focus:border-indigo-500 focus:outline-none"
-            >
-              <option value="ALL">All Priorities</option>
-              <option value="Critical">Critical</option>
-              <option value="High">High</option>
-              <option value="Medium">Medium</option>
-              <option value="Low">Low</option>
-            </select>
-          </div>
-
         </div>
 
         {/* Active Filter Summary Bar */}

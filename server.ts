@@ -5,6 +5,7 @@ import { google } from 'googleapis';
 import { createServer as createViteServer } from 'vite';
 import { initializeApp } from 'firebase/app';
 import { getFirestore, doc, setDoc, getDoc, getDocs, collection, getDocFromServer, setLogLevel, deleteDoc } from 'firebase/firestore';
+import { GoogleGenAI } from '@google/genai';
 import firebaseConfig from './firebase-applet-config.json';
 import { BugTask, AuditLogEntry, CurrentStage, TeamStage, GlobalStatus, UserAccessEntry, SheetValidationResult, SheetValidationIssue } from './src/types';
 import { INITIAL_SAMPLE_BUGS, SHEET_COLUMNS } from './src/constants';
@@ -15,10 +16,11 @@ try {
 } catch (_) {}
 
 const app = express();
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 
 app.use(express.json());
 app.use(cookieParser());
+
 
 // Initialize Firebase Firestore Database
 const firebaseApp = initializeApp(firebaseConfig);
@@ -2635,7 +2637,7 @@ app.post('/api/release-version', async (req: Request, res: Response) => {
 // GET /api/backups — list all available backup snapshots (Admin only)
 app.get('/api/backups', async (req: Request, res: Response) => {
   const authInfo = await getReqAccessInfo(req);
-  if (!authInfo.isAuthorized || authInfo.role !== 'Admin') {
+  if (!authInfo.isAuthorized || authInfo.userRole !== 'Admin') {
     return res.status(403).json({ error: 'Admin access required.' });
   }
   const backups = await fetchAllBackupMetas();
@@ -2645,7 +2647,7 @@ app.get('/api/backups', async (req: Request, res: Response) => {
 // POST /api/backups/trigger — manually trigger a backup snapshot (Admin only)
 app.post('/api/backups/trigger', async (req: Request, res: Response) => {
   const authInfo = await getReqAccessInfo(req);
-  if (!authInfo.isAuthorized || authInfo.role !== 'Admin') {
+  if (!authInfo.isAuthorized || authInfo.userRole !== 'Admin') {
     return res.status(403).json({ error: 'Admin access required.' });
   }
   const result = await createDailyBackup(authInfo.email || 'Admin (manual)');
@@ -2655,6 +2657,94 @@ app.post('/api/backups/trigger', async (req: Request, res: Response) => {
   // Also run cleanup while we're at it
   cleanupOldBackups().catch(() => {});
   res.json({ success: true, backup: result });
+});
+
+// POST /api/tasks/import — Bulk import/restore tasks from CSV or JSON backup file (Authorized users)
+app.post('/api/tasks/import', async (req: Request, res: Response) => {
+  const authInfo = await getReqAccessInfo(req);
+  if (!authInfo.isAuthorized) {
+    return res.status(403).json({ error: 'Access Denied: Only authorized users can import data.' });
+  }
+
+  const { tasks: importedTasks } = req.body;
+  if (!Array.isArray(importedTasks) || importedTasks.length === 0) {
+    return res.status(400).json({ error: 'No valid tasks provided for import.' });
+  }
+
+  let successCount = 0;
+  for (const item of importedTasks) {
+    if (!item.bugId || !item.description) continue;
+    const existingIdx = activeTasks.findIndex((t) => t.bugId === item.bugId);
+    const sanitizedTask: BugTask = {
+      bugId: String(item.bugId),
+      description: String(item.description),
+      reportedDate: item.reportedDate || new Date().toISOString().split('T')[0],
+      globalStatus: item.globalStatus || 'Open',
+      currentStage: item.currentStage || 'Admin',
+      priority: item.priority || 'Medium',
+      itemType: item.itemType || 'Bug',
+      typeOfTest: item.typeOfTest || '',
+      device: item.device || '',
+      gameVersion: item.gameVersion || '',
+      teamsToAddress: item.teamsToAddress || '',
+      reportedBy: item.reportedBy || 'QA Tester',
+      screenshotUrl: item.screenshotUrl || '',
+      storyPoints: item.storyPoints !== undefined ? Number(item.storyPoints) : 3,
+      admin: item.admin || { assignedTo: 'Admin', assignedDate: '', expectedCompletionDate: '', status: 'Open', notes: '' },
+      design: item.design || { assignedTo: '', assignedDate: '', expectedCompletionDate: '', status: 'Pending', notes: '' },
+      art: item.art || { assignedTo: '', assignedDate: '', expectedCompletionDate: '', status: 'Pending', notes: '' },
+      uiux: item.uiux || { assignedTo: '', assignedDate: '', expectedCompletionDate: '', status: 'Pending', notes: '' },
+      backend: item.backend || { assignedTo: '', assignedDate: '', expectedCompletionDate: '', status: 'Pending', notes: '' },
+      unity: item.unity || { assignedTo: '', assignedDate: '', expectedCompletionDate: '', status: 'Pending', notes: '' },
+      testing: item.testing || { assignedTo: '', assignedDate: '', expectedCompletionDate: '', status: 'Pending', notes: '' },
+      subTasks: Array.isArray(item.subTasks) ? item.subTasks : [],
+      lastUpdated: new Date().toISOString(),
+    };
+
+    if (existingIdx >= 0) {
+      activeTasks[existingIdx] = sanitizedTask;
+    } else {
+      activeTasks.push(sanitizedTask);
+    }
+    await persistTaskToFirestore(sanitizedTask);
+    successCount++;
+  }
+
+  addAuditLog(
+    'SYSTEM',
+    'BACKUP_RESTORE_IMPORT',
+    authInfo.email || 'Admin',
+    `Bulk imported & restored ${successCount} tasks from file.`,
+    'Master'
+  );
+
+  res.json({ success: true, count: successCount });
+});
+
+// POST /api/ai/analyze-bug — Google AI Studio / Gemini Bug Auto-Analyzer
+app.post('/api/ai/analyze-bug', async (req: Request, res: Response) => {
+  const { description } = req.body;
+  if (!description) {
+    return res.status(400).json({ error: 'Bug description is required for AI analysis.' });
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY || '';
+  if (!apiKey) {
+    return res.status(503).json({
+      error: 'Google AI Studio GEMINI_API_KEY is not set. Get a free API key at https://aistudio.google.com/app/apikey and set GEMINI_API_KEY=your_key in your .env or Cloud environment.',
+    });
+  }
+
+  try {
+    const aiClient = new GoogleGenAI({ apiKey });
+    const response = await aiClient.models.generateContent({
+      model: 'gemini-2.5-flash',
+      contents: `Analyze this game development bug report and return a JSON object with: priority (Low/Medium/High/Critical), itemType (Bug/Feature Request/UIUX Polish/Backend API/Performance/Art Asset), targetTeam (Unity/Back-end/UIUX/Art/Design/Testing), estimatedStoryPoints (1 to 13), and summaryNote.\n\nBug Description: "${description}"`,
+    });
+    res.json({ success: true, aiAnalysis: response.text });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message || 'Google AI Studio request failed' });
+  }
 });
 
 // ─────────────────────────────────────────────────────────────────────────────

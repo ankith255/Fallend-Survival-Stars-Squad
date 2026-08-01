@@ -1,6 +1,7 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   FileSpreadsheet,
+  DatabaseBackup,
   RefreshCw,
   Search,
   Filter,
@@ -47,6 +48,8 @@ import {
   ReporterBadge,
   EvidenceLinkButton,
 } from './BugVisualBadges';
+import { importTasksBulk } from '../services/api';
+
 
 // High-performance buffered cell input component to prevent keystroke lag and frequent network requests
 interface EditableCellInputProps {
@@ -164,6 +167,20 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
 
   // Freeze Columns toggle
   const [isColumnFrozen, setIsColumnFrozen] = useState(true);
+
+  // Ref for the sticky toolbar strip — used to calculate table top offset
+  const stickyToolbarRef = useRef<HTMLDivElement>(null);
+  const [toolbarHeight, setToolbarHeight] = useState(90); // approx filter strip height
+
+  useEffect(() => {
+    const el = stickyToolbarRef.current;
+    if (!el) return;
+    const updateHeight = () => setToolbarHeight(el.getBoundingClientRect().height);
+    updateHeight();
+    const ro = new ResizeObserver(updateHeight);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   // Auto Save status banner
   const [saveStatus, setSaveStatus] = useState<string | null>(null);
@@ -325,6 +342,9 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
     const start = (currentPage - 1) * (pageSize as number);
     return filteredTasks.slice(start, start + (pageSize as number));
   }, [filteredTasks, currentPage, pageSize]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [isImporting, setIsImporting] = useState(false);
+
   const handleExportCSV = () => {
     const headers = [
       'Row_Index',
@@ -399,6 +419,109 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+  };
+
+  const handleExportJSON = () => {
+    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(tasks, null, 2));
+    const link = document.createElement('a');
+    link.setAttribute('href', dataStr);
+    link.setAttribute('download', `database_backup_${new Date().toISOString().split('T')[0]}.json`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsImporting(true);
+    try {
+      const text = await file.text();
+      let imported: Partial<BugTask>[] = [];
+
+      if (file.name.endsWith('.json')) {
+        const parsed = JSON.parse(text);
+        imported = Array.isArray(parsed) ? parsed : parsed.tasks || [];
+      } else if (file.name.endsWith('.csv')) {
+        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        if (lines.length < 2) throw new Error('CSV file is empty or missing headers');
+        
+        const parseCSVRow = (rowStr: string): string[] => {
+          const result: string[] = [];
+          let current = '';
+          let inQuotes = false;
+          for (let i = 0; i < rowStr.length; i++) {
+            const char = rowStr[i];
+            if (char === '"') {
+              if (inQuotes && rowStr[i + 1] === '"') {
+                current += '"';
+                i++;
+              } else {
+                inQuotes = !inQuotes;
+              }
+            } else if (char === ',' && !inQuotes) {
+              result.push(current.trim());
+              current = '';
+            } else {
+              current += char;
+            }
+          }
+          result.push(current.trim());
+          return result;
+        };
+
+        const headers = parseCSVRow(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+        
+        for (let i = 1; i < lines.length; i++) {
+          const vals = parseCSVRow(lines[i]);
+          if (vals.length < 2) continue;
+          
+          const getVal = (possibleKeys: string[]) => {
+            const idx = headers.findIndex((h) => possibleKeys.some((k) => h.includes(k)));
+            return idx >= 0 ? vals[idx] : '';
+          };
+
+          const bugId = getVal(['bugid', 'id', 'bug']) || `BUG-${1000 + i}`;
+          const desc = getVal(['description', 'desc', 'issue']) || 'Imported Task';
+
+          imported.push({
+            bugId,
+            description: desc,
+            itemType: getVal(['classification', 'itemtype', 'type']) || 'Bug',
+            typeOfTest: getVal(['typeoftest', 'testtype', 'test']) || '',
+            reportedBy: getVal(['reportedby', 'reporter']) || 'QA Tester',
+            reportedDate: getVal(['reporteddate', 'date']) || new Date().toISOString().split('T')[0],
+            globalStatus: (getVal(['globalstatus', 'status']) as any) || 'Open',
+            currentStage: (getVal(['currentstage', 'stage']) as any) || 'Admin',
+            priority: (getVal(['priority']) as any) || 'Medium',
+            device: getVal(['device', 'hardware']) || '',
+            gameVersion: getVal(['gameversion', 'build', 'version']) || '',
+            teamsToAddress: getVal(['teamstoaddress', 'teams']) || '',
+            screenshotUrl: getVal(['screenshoturl', 'proof', 'link']) || '',
+            admin: { assignedTo: getVal(['adminassignedto', 'adminassigned']) || 'Admin', assignedDate: '', expectedCompletionDate: '', status: (getVal(['adminstatus']) as any) || 'Open', notes: '' },
+            design: { assignedTo: getVal(['designassignedto', 'designassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['designstatus']) as any) || 'Pending', notes: '' },
+            art: { assignedTo: getVal(['artassignedto', 'artassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['artstatus']) as any) || 'Pending', notes: '' },
+            uiux: { assignedTo: getVal(['uiuxassignedto', 'uiuxassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['uiuxstatus']) as any) || 'Pending', notes: '' },
+            backend: { assignedTo: getVal(['backendassignedto', 'backendassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['backendstatus']) as any) || 'Pending', notes: '' },
+            unity: { assignedTo: getVal(['unityassignedto', 'unityassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['unitystatus']) as any) || 'Pending', notes: '' },
+            testing: { assignedTo: getVal(['testingassignedto', 'testingassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['testingstatus']) as any) || 'Pending', notes: '' },
+          });
+        }
+      }
+
+      if (imported.length === 0) {
+        throw new Error('No valid tasks found in file.');
+      }
+
+      const res = await importTasksBulk(imported);
+      alert(`✅ Successfully imported & restored ${res.count} tasks into the Master Database!`);
+      if (onSync) onSync();
+    } catch (err: any) {
+      alert(`❌ Import Failed: ${err.message || 'Invalid file format'}`);
+    } finally {
+      setIsImporting(false);
+      if (e.target) e.target.value = '';
+    }
   };
 
   // Helper function to render inline team department cells
@@ -529,10 +652,10 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
   };
 
   return (
-    <div className="space-y-4 pb-12">
-      
-      {/* 1. GOOGLE SHEETS BRANDED TOP RIBBON */}
-      <div className="bg-white border border-slate-200 rounded-lg shadow-md overflow-hidden">
+    <div className="flex flex-col h-[calc(100vh-var(--header-height,112px)-1rem)] overflow-hidden gap-2">
+
+      {/* 1. GOOGLE SHEETS BRANDED TOP RIBBON (shrink-0) */}
+      <div className="bg-white border border-slate-200 rounded-lg shadow-sm overflow-hidden shrink-0">
         
         {/* Green Google Sheets Header Bar */}
         <div className="bg-[#0F9D58] text-white px-4 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -702,12 +825,41 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
               <span>{isColumnFrozen ? 'Columns Frozen' : 'Unfreeze'}</span>
             </button>
 
+            {/* Import & Export Backup Actions */}
+            <input
+              type="file"
+              ref={fileInputRef}
+              onChange={handleImportFile}
+              accept=".csv,.json"
+              className="hidden"
+            />
+
+            <button
+              onClick={() => fileInputRef.current?.click()}
+              disabled={isImporting}
+              className="flex items-center gap-1 bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold px-2.5 py-0.5 rounded shadow-2xs transition-colors cursor-pointer disabled:opacity-50"
+              title="Import or restore database tasks from a CSV or JSON backup file"
+            >
+              <Upload className="h-3 w-3" />
+              <span>{isImporting ? 'Importing...' : 'Import Data (CSV/JSON)'}</span>
+            </button>
+
             <button
               onClick={handleExportCSV}
               className="flex items-center gap-1 bg-slate-800 hover:bg-slate-700 text-white text-[11px] font-semibold px-2.5 py-0.5 rounded shadow-2xs transition-colors cursor-pointer"
+              title="Export current table data as Google Sheet CSV"
             >
               <Download className="h-3 w-3" />
               <span>Export CSV</span>
+            </button>
+
+            <button
+              onClick={handleExportJSON}
+              className="flex items-center gap-1 bg-slate-900 hover:bg-black text-slate-200 text-[11px] font-semibold px-2.5 py-0.5 rounded shadow-2xs transition-colors cursor-pointer border border-slate-700"
+              title="Download 100% complete database snapshot JSON file"
+            >
+              <DatabaseBackup className="h-3 w-3 text-indigo-400" />
+              <span>Backup JSON</span>
             </button>
           </div>
         </div>
@@ -757,57 +909,43 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
           )}
         </div>
 
-        {/* Search & Multi-Filter Control Strip */}
-        <div className="bg-slate-50/95 backdrop-blur-md p-3 border-b border-slate-200 space-y-2.5 sticky top-[var(--header-height,112px)] z-30 shadow-2xs">
-          {/* Top Row: Prominent Search Box */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2.5">
-            <div className="relative flex-1 min-w-[260px]">
-              <Search className="absolute left-3 top-2.5 h-4 w-4 text-indigo-500 pointer-events-none" />
-              <input
-                type="text"
-                placeholder="Search spreadsheet data, assignees, notes, bug #IDs..."
-                value={searchTerm}
-                onChange={(e) => {
-                  setSearchTerm(e.target.value);
-                  if (onSearchChange) onSearchChange(e.target.value);
+        {/* Single Horizontal Search & Multi-Filter Control Bar */}
+        <div ref={stickyToolbarRef} className="bg-slate-50/95 backdrop-blur-md px-3 py-2 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2.5 sticky top-[var(--header-height,112px)] z-30 shadow-2xs">
+          {/* Search Box */}
+          <div className="relative flex-1 min-w-[220px] max-w-sm">
+            <Search className="absolute left-2.5 top-2 h-3.5 w-3.5 text-indigo-500 pointer-events-none" />
+            <input
+              type="text"
+              placeholder="Search data, assignees, notes, #IDs..."
+              value={searchTerm}
+              onChange={(e) => {
+                setSearchTerm(e.target.value);
+                if (onSearchChange) onSearchChange(e.target.value);
+              }}
+              className="w-full bg-white border border-slate-300 rounded-lg pl-8 pr-14 py-1.5 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 font-medium transition-all shadow-2xs"
+            />
+            {searchTerm && (
+              <button
+                onClick={() => {
+                  setSearchTerm('');
+                  if (onSearchChange) onSearchChange('');
                 }}
-                className="w-full bg-white border border-slate-300 rounded-lg pl-9 pr-20 py-2 text-xs text-slate-900 placeholder-slate-400 focus:outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/20 font-medium transition-all shadow-2xs"
-              />
-              {searchTerm ? (
-                <button
-                  onClick={() => {
-                    setSearchTerm('');
-                    if (onSearchChange) onSearchChange('');
-                  }}
-                  className="absolute right-2 top-1.5 px-2 py-1 rounded text-[11px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-200/80 hover:bg-slate-300 transition-colors"
-                >
-                  Clear
-                </button>
-              ) : (
-                <span className="absolute right-2.5 top-2 text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
-                  Search
-                </span>
-              )}
-            </div>
-
-            <div className="text-xs text-slate-500 font-medium shrink-0 flex items-center gap-2">
-              <span className="bg-white border border-slate-200 px-2.5 py-1 rounded-md font-mono text-[11px] text-slate-700 font-bold shadow-2xs">
-                Showing {filteredTasks.length} / {tasks.length} rows
-              </span>
-            </div>
+                className="absolute right-1.5 top-1 px-1.5 py-0.5 rounded text-[10px] font-semibold text-slate-600 hover:text-slate-900 bg-slate-200/80 hover:bg-slate-300 transition-colors"
+              >
+                Clear
+              </button>
+            )}
           </div>
 
-          {/* Bottom Row: Filters */}
-          <div className="flex flex-wrap items-center gap-2 text-xs pt-2 border-t border-slate-200/80">
-            <span className="text-[10px] uppercase font-bold text-slate-400 mr-1 flex items-center gap-1">
-              <Filter className="h-3.5 w-3.5 text-indigo-500" /> Filters:
-            </span>
+          {/* Filter Dropdowns */}
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <Filter className="h-3.5 w-3.5 text-indigo-500 shrink-0" />
 
             {/* Classification Filter */}
             <select
               value={selectedItemType}
               onChange={(e) => setSelectedItemType(e.target.value)}
-              className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs"
+              className="bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs cursor-pointer"
             >
               <option value="ALL">All Classifications</option>
               <option value="Bug">Bugs</option>
@@ -821,7 +959,7 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
             <select
               value={selectedTypeOfTest}
               onChange={(e) => setSelectedTypeOfTest(e.target.value)}
-              className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs"
+              className="bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs cursor-pointer"
             >
               <option value="ALL">All Test Categories</option>
               <option value="Buildings">Buildings</option>
@@ -835,7 +973,7 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
             <select
               value={selectedTeamFilter}
               onChange={(e) => setSelectedTeamFilter(e.target.value as any)}
-              className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs"
+              className="bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs cursor-pointer"
             >
               <option value="ALL">All Pipeline Stages</option>
               {TEAMS.map((t) => (
@@ -849,7 +987,7 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
             <select
               value={selectedStatus}
               onChange={(e) => setSelectedStatus(e.target.value)}
-              className="bg-white border border-slate-300 rounded-lg px-2.5 py-1.5 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs"
+              className="bg-white border border-slate-300 rounded-lg px-2 py-1 text-xs text-slate-700 font-medium focus:outline-none focus:border-indigo-500 shadow-2xs cursor-pointer"
             >
               <option value="ALL">All Statuses</option>
               <option value="Open">Open</option>
@@ -858,17 +996,24 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
               <option value="Completed">Completed</option>
             </select>
           </div>
-        </div>
-      </div>
 
-      {/* 2. AUTHENTIC GOOGLE SPREADSHEET MATRIX TABLE WITH DIRECT INLINE EDITING */}
-      <div className="bg-white border border-slate-200 rounded-lg shadow-sm overflow-hidden relative z-0 isolate">
-        
-        <div className="overflow-x-auto overflow-y-auto max-h-[calc(100vh-var(--header-height,112px)-210px)] min-h-[380px] relative">
+          {/* Row Count Badge */}
+          <div className="text-xs text-slate-500 font-medium shrink-0">
+            <span className="bg-white border border-slate-200 px-2.5 py-1 rounded-md font-mono text-[11px] text-slate-700 font-bold shadow-2xs">
+              Showing {filteredTasks.length} / {tasks.length} rows
+            </span>
+          </div>
+        </div>{/* end filter strip */}
+      </div>{/* end top ribbon card */}
+
+      {/* 2. AUTHENTIC GOOGLE SPREADSHEET MATRIX TABLE WITH DIRECT INLINE EDITING (flex-1) */}
+      <div className="bg-white border border-slate-200 rounded-lg shadow-sm flex-1 flex flex-col min-h-0 overflow-hidden relative z-0 isolate">
+
+        <div className="flex-1 overflow-x-auto overflow-y-auto relative min-h-0">
           <table className="w-full text-left text-xs border-collapse">
             
             {/* ROW 1: GOOGLE SHEETS COLUMN LETTERS (A, B, C, D, E...) */}
-            <thead className="sticky top-0 z-30 bg-slate-200 text-slate-600 text-[10px] font-mono font-bold select-none border-b border-slate-300">
+            <thead className="sticky top-0 z-40 bg-slate-200 text-slate-600 text-[10px] font-mono font-bold select-none border-b border-slate-300">
               <tr>
                 <th className={`p-1 text-center border-r border-slate-300 bg-slate-300 min-w-[50px] ${isColumnFrozen ? 'sticky left-0 z-40' : ''}`}>
                   
@@ -1368,8 +1513,8 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
           </table>
         </div>
 
-        {/* PAGINATION TOOLBAR */}
-        <div className="bg-slate-50 border-t border-slate-300 px-4 py-2 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
+        {/* PAGINATION TOOLBAR (shrink-0) */}
+        <div className="shrink-0 bg-slate-50 border-t border-slate-300 px-4 py-2 flex flex-col sm:flex-row items-center justify-between gap-3 text-xs text-slate-600">
           <div className="flex items-center gap-2">
             <span className="font-semibold text-slate-700">Rows per page:</span>
             <select
@@ -1444,8 +1589,8 @@ export const SheetExplorerView: React.FC<SheetExplorerViewProps> = ({
           )}
         </div>
 
-        {/* 3. AUTHENTIC GOOGLE SHEETS BOTTOM TAB BAR */}
-        <div className="bg-slate-100 border-t border-slate-300 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+        {/* 3. AUTHENTIC GOOGLE SHEETS BOTTOM TAB BAR (shrink-0) */}
+        <div className="shrink-0 bg-slate-100 border-t border-slate-300 px-3 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
           {/* Bottom Sheet Tabs */}
           <div className="flex items-center space-x-1 overflow-x-auto no-scrollbar py-0.5">
             <button

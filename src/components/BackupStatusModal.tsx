@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   X,
   DatabaseBackup,
@@ -10,13 +10,17 @@ import {
   Layers,
   CalendarDays,
   Zap,
+  Upload,
+  Download,
 } from 'lucide-react';
-import { fetchBackups, triggerBackup, BackupMeta } from '../services/api';
+import { fetchBackups, triggerBackup, importTasksBulk, BackupMeta } from '../services/api';
 
 interface BackupStatusModalProps {
   isOpen: boolean;
   onClose: () => void;
+  onSync?: () => void;
 }
+
 
 function formatDate(iso: string): string {
   try {
@@ -42,12 +46,14 @@ function relativeTime(dateKey: string): string {
   return `${days} days ago`;
 }
 
-export const BackupStatusModal: React.FC<BackupStatusModalProps> = ({ isOpen, onClose }) => {
+export const BackupStatusModal: React.FC<BackupStatusModalProps> = ({ isOpen, onClose, onSync }) => {
   const [backups, setBackups] = useState<BackupMeta[]>([]);
   const [retentionDays, setRetentionDays] = useState(30);
   const [isLoading, setIsLoading] = useState(false);
   const [isTriggeringBackup, setIsTriggeringBackup] = useState(false);
+  const [isRestoring, setIsRestoring] = useState(false);
   const [message, setMessage] = useState<{ text: string; isError?: boolean } | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const loadBackups = async () => {
     setIsLoading(true);
@@ -84,6 +90,95 @@ export const BackupStatusModal: React.FC<BackupStatusModalProps> = ({ isOpen, on
       setMessage({ text: err?.message || 'Backup failed. Try again.', isError: true });
     } finally {
       setIsTriggeringBackup(false);
+    }
+  };
+
+  const handleRestoreFromFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setIsRestoring(true);
+    setMessage(null);
+    try {
+      const text = await file.text();
+      let imported: any[] = [];
+      if (file.name.endsWith('.json')) {
+        const parsed = JSON.parse(text);
+        imported = Array.isArray(parsed) ? parsed : parsed.tasks || [];
+      } else if (file.name.endsWith('.csv')) {
+        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+        if (lines.length < 2) throw new Error('CSV file is empty or missing headers');
+        
+        const parseCSVRow = (rowStr: string): string[] => {
+          const result: string[] = [];
+          let current = '';
+          let inQuotes = false;
+          for (let i = 0; i < rowStr.length; i++) {
+            const char = rowStr[i];
+            if (char === '"') {
+              if (inQuotes && rowStr[i + 1] === '"') {
+                current += '"';
+                i++;
+              } else {
+                inQuotes = !inQuotes;
+              }
+            } else if (char === ',' && !inQuotes) {
+              result.push(current.trim());
+              current = '';
+            } else {
+              current += char;
+            }
+          }
+          result.push(current.trim());
+          return result;
+        };
+
+        const headers = parseCSVRow(lines[0]).map((h) => h.toLowerCase().replace(/[^a-z0-9]/g, ''));
+        
+        for (let i = 1; i < lines.length; i++) {
+          const vals = parseCSVRow(lines[i]);
+          if (vals.length < 2) continue;
+          
+          const getVal = (possibleKeys: string[]) => {
+            const idx = headers.findIndex((h) => possibleKeys.some((k) => h.includes(k)));
+            return idx >= 0 ? vals[idx] : '';
+          };
+
+          const bugId = getVal(['bugid', 'id', 'bug']) || `BUG-${1000 + i}`;
+          const desc = getVal(['description', 'desc', 'issue']) || 'Imported Task';
+
+          imported.push({
+            bugId,
+            description: desc,
+            itemType: getVal(['classification', 'itemtype', 'type']) || 'Bug',
+            typeOfTest: getVal(['typeoftest', 'testtype', 'test']) || '',
+            reportedBy: getVal(['reportedby', 'reporter']) || 'QA Tester',
+            reportedDate: getVal(['reporteddate', 'date']) || new Date().toISOString().split('T')[0],
+            globalStatus: (getVal(['globalstatus', 'status']) as any) || 'Open',
+            currentStage: (getVal(['currentstage', 'stage']) as any) || 'Admin',
+            priority: (getVal(['priority']) as any) || 'Medium',
+            device: getVal(['device', 'hardware']) || '',
+            gameVersion: getVal(['gameversion', 'build', 'version']) || '',
+            teamsToAddress: getVal(['teamstoaddress', 'teams']) || '',
+            screenshotUrl: getVal(['screenshoturl', 'proof', 'link']) || '',
+            admin: { assignedTo: getVal(['adminassignedto', 'adminassigned']) || 'Admin', assignedDate: '', expectedCompletionDate: '', status: (getVal(['adminstatus']) as any) || 'Open', notes: '' },
+            design: { assignedTo: getVal(['designassignedto', 'designassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['designstatus']) as any) || 'Pending', notes: '' },
+            art: { assignedTo: getVal(['artassignedto', 'artassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['artstatus']) as any) || 'Pending', notes: '' },
+            uiux: { assignedTo: getVal(['uiuxassignedto', 'uiuxassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['uiuxstatus']) as any) || 'Pending', notes: '' },
+            backend: { assignedTo: getVal(['backendassignedto', 'backendassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['backendstatus']) as any) || 'Pending', notes: '' },
+            unity: { assignedTo: getVal(['unityassignedto', 'unityassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['unitystatus']) as any) || 'Pending', notes: '' },
+            testing: { assignedTo: getVal(['testingassignedto', 'testingassigned']) || '', assignedDate: '', expectedCompletionDate: '', status: (getVal(['testingstatus']) as any) || 'Pending', notes: '' },
+          });
+        }
+      }
+
+      const res = await importTasksBulk(imported);
+      setMessage({ text: `✅ Restored & synced ${res.count} tasks from file "${file.name}"!` });
+      if (onSync) onSync();
+    } catch (err: any) {
+      setMessage({ text: `Restore failed: ${err.message || 'Invalid file format'}`, isError: true });
+    } finally {
+      setIsRestoring(false);
+      if (e.target) e.target.value = '';
     }
   };
 
@@ -152,17 +247,37 @@ export const BackupStatusModal: React.FC<BackupStatusModalProps> = ({ isOpen, on
               </span>
             </div>
 
-            <button
-              onClick={handleTriggerBackup}
-              disabled={isTriggeringBackup}
-              className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-all disabled:opacity-60 shrink-0"
-            >
-              {isTriggeringBackup
-                ? <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                : <Zap className="h-3.5 w-3.5" />
-              }
-              <span>{isTriggeringBackup ? 'Backing Up...' : 'Backup Now'}</span>
-            </button>
+            <div className="flex items-center gap-2 shrink-0">
+              <input
+                type="file"
+                ref={fileInputRef}
+                onChange={handleRestoreFromFile}
+                accept=".csv,.json"
+                className="hidden"
+              />
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={isRestoring}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-800 border border-slate-300 shadow-2xs transition-all disabled:opacity-60 cursor-pointer"
+                title="Restore tasks from CSV or JSON file"
+              >
+                <Upload className="h-3.5 w-3.5 text-indigo-600" />
+                <span>{isRestoring ? 'Restoring...' : 'Restore File'}</span>
+              </button>
+
+              <button
+                onClick={handleTriggerBackup}
+                disabled={isTriggeringBackup}
+                className="flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-all disabled:opacity-60 cursor-pointer"
+              >
+                {isTriggeringBackup
+                  ? <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  : <Zap className="h-3.5 w-3.5" />
+                }
+                <span>{isTriggeringBackup ? 'Backing Up...' : 'Backup Now'}</span>
+              </button>
+            </div>
           </div>
         </div>
 
