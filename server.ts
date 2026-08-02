@@ -1,11 +1,16 @@
+import 'dotenv/config';
 import express, { Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 import path from 'path';
+import fs from 'fs';
+import crypto from 'crypto';
 import { google } from 'googleapis';
 import { createServer as createViteServer } from 'vite';
 import { initializeApp } from 'firebase/app';
 import { getFirestore, doc, setDoc, getDoc, getDocs, collection, getDocFromServer, setLogLevel, deleteDoc } from 'firebase/firestore';
 import { GoogleGenAI } from '@google/genai';
+import bcrypt from 'bcryptjs';
+import nodemailer from 'nodemailer';
 import firebaseConfig from './firebase-applet-config.json';
 import { BugTask, AuditLogEntry, CurrentStage, TeamStage, GlobalStatus, UserAccessEntry, SheetValidationResult, SheetValidationIssue } from './src/types';
 import { INITIAL_SAMPLE_BUGS, SHEET_COLUMNS } from './src/constants';
@@ -106,7 +111,170 @@ let userAccessRoster: UserAccessEntry[] = [
     addedAt: new Date().toISOString(),
     notes: 'Initial Project Owner / Administrator',
   },
+  {
+    email: 'ankith4java@gmail.com',
+    role: 'Admin',
+    status: 'Active',
+    addedBy: 'System Bootstrap',
+    addedAt: new Date().toISOString(),
+    notes: 'Project Administrator',
+  },
 ];
+
+// ─── Password Hash File Persistence (gitignored, no plaintext ever) ──────────
+const PASSWORDS_FILE = path.join(process.cwd(), 'passwords.local.json');
+
+function loadHashFile(): Record<string, string> {
+  try {
+    if (fs.existsSync(PASSWORDS_FILE)) {
+      return JSON.parse(fs.readFileSync(PASSWORDS_FILE, 'utf-8'));
+    }
+  } catch {}
+  return {};
+}
+
+function saveHashFile(hashes: Record<string, string>) {
+  try {
+    fs.writeFileSync(PASSWORDS_FILE, JSON.stringify(hashes, null, 2), 'utf-8');
+  } catch (e) {
+    console.error('[Auth] Failed to save passwords.local.json:', e);
+  }
+}
+
+async function persistPasswordHash(email: string, hash: string) {
+  const hashes = loadHashFile();
+  hashes[email.toLowerCase()] = hash;
+  saveHashFile(hashes);
+  // Also persist to Firestore if available
+  const entry = userAccessRoster.find((u) => u.email.toLowerCase() === email.toLowerCase());
+  if (entry) {
+    entry.passwordHash = hash;
+    await persistUserRosterToFirestore(entry);
+  }
+}
+
+// ─── OTP Store (in-memory, expiry + attempt limits) ──────────────────────────
+interface OtpEntry {
+  code: string;
+  expiresAt: number;  // ms timestamp
+  attempts: number;
+  type: 'forgot-password' | 'setup';
+}
+const otpStore = new Map<string, OtpEntry>(); // key = email or 'setup'
+
+const OTP_TTL_MS = 10 * 60 * 1000;      // 10 minutes
+const SETUP_OTP_TTL_MS = 30 * 60 * 1000; // 30 minutes
+const MAX_OTP_ATTEMPTS = 5;
+
+function generateOtp(length = 6): string {
+  return Array.from({ length }, () => crypto.randomInt(0, 10)).join('');
+}
+
+function generateSetupCode(): string {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const seg = () => Array.from({ length: 4 }, () => chars[crypto.randomInt(0, chars.length)]).join('');
+  return `FSS-${seg()}-${seg()}`;
+}
+
+// ─── Email OTP Sender (Nodemailer + Gmail SMTP) ──────────────────────────────
+const EMAIL_USER = process.env.EMAIL_USER || '';
+const EMAIL_APP_PASSWORD = process.env.EMAIL_APP_PASSWORD || '';
+
+function getMailTransporter() {
+  if (!EMAIL_USER || !EMAIL_APP_PASSWORD) return null;
+  return nodemailer.createTransport({
+    service: 'gmail',
+    auth: { user: EMAIL_USER, pass: EMAIL_APP_PASSWORD },
+  });
+}
+
+async function sendOtpEmail(toEmail: string, otp: string, type: 'forgot-password' | 'setup'): Promise<boolean> {
+  const transporter = getMailTransporter();
+  if (!transporter) {
+    console.warn('[Email] No email config — OTP for', toEmail, 'is:', otp, '(check console — dev mode only)');
+    return true; // Return true in dev so the flow continues
+  }
+  const subject = type === 'setup'
+    ? '🔐 FSS Tracker — Admin Setup Code'
+    : '🔑 FSS Tracker — Password Reset OTP';
+  const html = `
+    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#0f172a;padding:32px;">
+      <div style="max-width:480px;margin:0 auto;background:#1e293b;border:1px solid #334155;border-radius:16px;padding:32px;">
+        <div style="text-align:center;margin-bottom:24px;">
+          <div style="display:inline-block;background:#4f46e5;color:white;font-weight:900;font-size:18px;padding:8px 16px;border-radius:8px;">FSS</div>
+          <h2 style="color:#f8fafc;font-size:20px;margin:16px 0 4px;">Fallend Survival Stars Squad</h2>
+          <p style="color:#94a3b8;font-size:13px;margin:0;">${type === 'setup' ? 'Admin Account Setup' : 'Password Reset Request'}</p>
+        </div>
+        <div style="background:#0f172a;border:1px solid #334155;border-radius:12px;padding:24px;text-align:center;margin-bottom:24px;">
+          <p style="color:#94a3b8;font-size:12px;text-transform:uppercase;letter-spacing:0.1em;margin:0 0 12px;">Your ${type === 'setup' ? 'Setup Code' : 'One-Time Password'}</p>
+          <div style="font-size:36px;font-weight:900;letter-spacing:0.15em;color:#a5b4fc;font-family:monospace;">${otp}</div>
+          <p style="color:#64748b;font-size:11px;margin:12px 0 0;">Expires in ${type === 'setup' ? '30' : '10'} minutes · Do not share this code</p>
+        </div>
+        <p style="color:#64748b;font-size:12px;text-align:center;margin:0;">If you did not request this, ignore this email. Your account is safe.</p>
+      </div>
+    </div>
+  `;
+  try {
+    await transporter.sendMail({ from: `"FSS Tracker" <${EMAIL_USER}>`, to: toEmail, subject, html });
+    console.log(`[Email] OTP sent to ${toEmail}`);
+    return true;
+  } catch (e: any) {
+    console.error('[Email] Failed to send OTP:', e.message);
+    return false;
+  }
+}
+
+// ─── First-Time Admin Setup ──────────────────────────────────────────────────
+let setupOtpActive = false;
+
+async function ensureAdminPassword() {
+  const adminEntry = userAccessRoster.find((u) => u.email.toLowerCase() === 'ankidelta@gmail.com');
+  if (!adminEntry) return;
+
+  // 1. Try loading from hash file first (most secure — no env var needed)
+  const hashFile = loadHashFile();
+  if (hashFile['ankidelta@gmail.com']) {
+    adminEntry.passwordHash = hashFile['ankidelta@gmail.com'];
+    console.log('[Auth] Admin password loaded from passwords.local.json.');
+    return;
+  }
+
+  // 2. Try ADMIN_PASSWORD env var (one-time bootstrap, then remove from .env)
+  const rawPassword = process.env.ADMIN_PASSWORD;
+  if (rawPassword && rawPassword.length >= 8) {
+    adminEntry.passwordHash = await bcrypt.hash(rawPassword, 12);
+    await persistPasswordHash('ankidelta@gmail.com', adminEntry.passwordHash);
+    console.log('[Auth] Admin password bootstrapped from ADMIN_PASSWORD env var.');
+    console.log('[Auth] ✅ You can now remove ADMIN_PASSWORD from your .env file.');
+    return;
+  }
+
+  // 3. No password anywhere — generate a first-time setup OTP
+  const setupCode = generateSetupCode();
+  otpStore.set('__admin_setup__', {
+    code: setupCode,
+    expiresAt: Date.now() + SETUP_OTP_TTL_MS,
+    attempts: 0,
+    type: 'setup',
+  });
+  setupOtpActive = true;
+
+  const border = '═'.repeat(50);
+  console.log(`\n╔${border}╗`);
+  console.log(`║  🔐 FIRST-TIME ADMIN SETUP REQUIRED                ║`);
+  console.log(`║                                                    ║`);
+  console.log(`║  Setup Code: ${setupCode.padEnd(36)}║`);
+  console.log(`║                                                    ║`);
+  console.log(`║  Open: http://localhost:3000/setup                 ║`);
+  console.log(`║  Enter the code above to set your admin password.  ║`);
+  console.log(`║  Code expires in 30 minutes.                       ║`);
+  console.log(`╚${border}╝\n`);
+
+  // Also email it if email is configured
+  if (EMAIL_USER && adminEntry.email !== EMAIL_USER) {
+    await sendOtpEmail(adminEntry.email, setupCode, 'setup');
+  }
+}
 
 // Sheet Validation Report
 let latestValidationReport: SheetValidationResult | null = {
@@ -508,39 +676,135 @@ function getOAuth2Client(tokens?: any) {
   return oAuth2Client;
 }
 
-// Helper to extract tokens from headers or cookies
-function getTokensFromReq(req: Request) {
-  let tokens: any = null;
+// ─── Cryptographic JWT Token Engine (HMAC-SHA256) ────────────────────────────
+const JWT_SECRET = process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex');
 
-  // Check Authorization header first (for localStorage token fallback inside iframe)
+function base64UrlEncode(input: string | Buffer): string {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  return buf.toString('base64').replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+function base64UrlDecode(str: string): string {
+  let base64 = str.replace(/-/g, '+').replace(/_/g, '/');
+  while (base64.length % 4) base64 += '=';
+  return Buffer.from(base64, 'base64').toString('utf-8');
+}
+
+function signJwtPayload(payload: any, expiresInDays = 7): string {
+  const header = { alg: 'HS256', typ: 'JWT' };
+  const exp = Math.floor(Date.now() / 1000) + expiresInDays * 24 * 60 * 60;
+  const fullPayload = { ...payload, exp, iat: Math.floor(Date.now() / 1000) };
+
+  const encodedHeader = base64UrlEncode(JSON.stringify(header));
+  const encodedPayload = base64UrlEncode(JSON.stringify(fullPayload));
+
+  const signature = crypto
+    .createHmac('sha256', JWT_SECRET)
+    .update(`${encodedHeader}.${encodedPayload}`)
+    .digest();
+  const encodedSignature = base64UrlEncode(signature);
+
+  return `${encodedHeader}.${encodedPayload}.${encodedSignature}`;
+}
+
+function verifyJwtToken(token: string): any | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+
+  const [encodedHeader, encodedPayload, encodedSignature] = parts;
+
+  const expectedSig = base64UrlEncode(
+    crypto
+      .createHmac('sha256', JWT_SECRET)
+      .update(`${encodedHeader}.${encodedPayload}`)
+      .digest()
+  );
+
+  try {
+    const sigBuf = Buffer.from(encodedSignature);
+    const expBuf = Buffer.from(expectedSig);
+    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+      return null; // Invalid signature — forged cookie or header!
+    }
+  } catch {
+    return null;
+  }
+
+  try {
+    const payload = JSON.parse(base64UrlDecode(encodedPayload));
+    if (payload.exp && payload.exp < Math.floor(Date.now() / 1000)) {
+      return null; // Expired token!
+    }
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+// ─── IP Rate Limiting Engine ──────────────────────────────────────────────────
+interface RateLimitRecord {
+  attempts: number;
+  resetAt: number;
+}
+const rateLimitStore = new Map<string, RateLimitRecord>();
+
+function checkIpRateLimit(ip: string, maxAttempts = 5, windowMs = 15 * 60 * 1000): { allowed: boolean; remaining: number; resetSec: number } {
+  const now = Date.now();
+  let record = rateLimitStore.get(ip);
+
+  if (!record || now > record.resetAt) {
+    record = { attempts: 1, resetAt: now + windowMs };
+    rateLimitStore.set(ip, record);
+    return { allowed: true, remaining: maxAttempts - 1, resetSec: Math.ceil(windowMs / 1000) };
+  }
+
+  if (record.attempts >= maxAttempts) {
+    return { allowed: false, remaining: 0, resetSec: Math.ceil((record.resetAt - now) / 1000) };
+  }
+
+  record.attempts++;
+  return { allowed: true, remaining: maxAttempts - record.attempts, resetSec: Math.ceil((record.resetAt - now) / 1000) };
+}
+
+// Helper to extract tokens from headers or cookies (strictly validates JWT signatures)
+function getTokensFromReq(req: Request) {
+  let rawToken: string | null = null;
+
+  // Check Authorization header first
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    try {
-      const raw = authHeader.substring(7);
-      tokens = JSON.parse(raw);
-    } catch {
-      // fallback
+    rawToken = authHeader.substring(7).trim();
+  }
+
+  if (!rawToken && req.cookies?.google_tokens) {
+    rawToken = req.cookies.google_tokens;
+  }
+
+  if (!rawToken) return null;
+
+  // 1. Try verifying as cryptographically signed JWT token
+  const jwtPayload = verifyJwtToken(rawToken);
+  if (jwtPayload && jwtPayload.direct_user) {
+    return { direct_user: jwtPayload.direct_user };
+  }
+
+  // 2. Fallback for Google OAuth tokens (JSON string containing access_token)
+  try {
+    const parsed = JSON.parse(rawToken);
+    if (parsed && typeof parsed === 'object') {
+      // Reject any raw direct_user JSON that is not a signed JWT
+      if (parsed.direct_user && !jwtPayload) {
+        console.warn(`[Security] Rejected forged unsigned direct_user token from IP: ${req.ip}`);
+        return null;
+      }
+      if (parsed.access_token || parsed.refresh_token || parsed.id_token) {
+        return parsed;
+      }
     }
-  }
+  } catch {}
 
-  if (!tokens && req.cookies?.google_tokens) {
-    try {
-      tokens = JSON.parse(req.cookies.google_tokens);
-    } catch {
-      tokens = null;
-    }
-  }
-
-  // Validate token payload
-  if (!tokens || typeof tokens !== 'object') {
-    return null;
-  }
-
-  if (!tokens.direct_user && !tokens.access_token && !tokens.refresh_token && !tokens.id_token) {
-    return null;
-  }
-
-  return tokens;
+  return null;
 }
 
 // Add an audit log entry
@@ -869,19 +1133,10 @@ async function getReqAccessInfo(req: Request): Promise<{
   email: string;
 }> {
   const tokens = getTokensFromReq(req);
-  const isExplicitlyLoggedOut = req.cookies?.logged_out === 'true' || req.headers['x-logged-out'] === 'true';
 
+  // Production: no auto-login fallback — unauthenticated = denied
   if (!tokens) {
-    if (isExplicitlyLoggedOut) {
-      return { authenticated: false, isAuthorized: false, userRole: 'Unauthorized', email: '' };
-    }
-    // Default Administrator session for seamless preview & applet usage
-    return {
-      authenticated: true,
-      isAuthorized: true,
-      userRole: 'Admin',
-      email: 'ankidelta@gmail.com',
-    };
+    return { authenticated: false, isAuthorized: false, userRole: 'Unauthorized', email: '' };
   }
 
   if (tokens.direct_user?.email) {
@@ -1335,17 +1590,25 @@ async function pushTaskToGoogleSheet(tokens: any, task: BugTask) {
 
 // --- AUTH ROUTES ---
 
-app.post('/api/auth/gmail-login', async (req: Request, res: Response) => {
-  const { email, name } = req.body;
-  if (!email || typeof email !== 'string') {
-    return res.status(400).json({ error: 'Valid Gmail address is required' });
+// POST /api/auth/login — Email + Password authentication
+app.post('/api/auth/login', async (req: Request, res: Response) => {
+  const ip = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
+  const rateLimit = checkIpRateLimit(ip, 5, 15 * 60 * 1000);
+  if (!rateLimit.allowed) {
+    return res.status(429).json({ error: `Too many failed login attempts from your IP. Please try again in ${rateLimit.resetSec} seconds.` });
+  }
+
+  const { email, password } = req.body;
+  if (!email || typeof email !== 'string' || !password || typeof password !== 'string') {
+    return res.status(400).json({ error: 'Email and password are required.' });
   }
 
   const cleanEmail = email.trim().toLowerCase();
 
-  // Enforce strict access control check against userAccessRoster & Admin
+  // Check roster authorization first
   const accessInfo = getUserAccessInfo(cleanEmail);
   if (!accessInfo.isAuthorized) {
+    // Auto-register as Pending so admin can approve later
     let entry = userAccessRoster.find((u) => u.email.toLowerCase() === cleanEmail);
     if (!entry) {
       entry = {
@@ -1353,39 +1616,368 @@ app.post('/api/auth/gmail-login', async (req: Request, res: Response) => {
         role: 'Dev',
         status: 'Pending',
         addedAt: new Date().toISOString(),
-        notes: 'Requested access via Gmail Sign In',
+        notes: 'Requested access via Login form',
       };
       userAccessRoster.push(entry);
       await persistUserRosterToFirestore(entry);
     }
+    // Return generic error — do not reveal whether email exists
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
 
-    return res.status(403).json({
-      error: `Access Pending: Email "${cleanEmail}" is not authorized yet. An access request has been sent to Administrator (ankidelta@gmail.com).`,
-      notAuthorized: true,
-      email: cleanEmail,
-      status: entry.status,
+  const entry = userAccessRoster.find((u) => u.email.toLowerCase() === cleanEmail);
+
+  // If no password has been set yet for this user
+  if (!entry?.passwordHash) {
+    return res.status(401).json({
+      error: 'No password set for this account. Please contact an Administrator to set your password.',
+      noPasswordSet: true,
     });
   }
 
-  const displayName = name || cleanEmail.split('@')[0];
+  // Verify password
+  const passwordMatch = await bcrypt.compare(password, entry.passwordHash);
+  if (!passwordMatch) {
+    return res.status(401).json({ error: 'Invalid email or password.' });
+  }
+
+  const displayName = entry.notes?.includes('Owner') ? 'Anki Delta' : cleanEmail.split('@')[0];
   const user = {
     email: cleanEmail,
     name: displayName,
     picture: `https://api.dicebear.com/7.x/initials/svg?seed=${encodeURIComponent(displayName)}`,
   };
 
-  const tokens = { direct_user: user };
-  const tokenStr = JSON.stringify(tokens);
+  // Generate cryptographically signed HMAC-SHA256 JWT Token
+  const jwtToken = signJwtPayload({ direct_user: user }, 7);
 
   res.clearCookie('logged_out', { sameSite: 'none', secure: true });
-  res.cookie('google_tokens', tokenStr, {
+  res.cookie('google_tokens', jwtToken, {
     httpOnly: true,
-    secure: true,
-    sameSite: 'none',
-    maxAge: 30 * 24 * 60 * 60 * 1000,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
   });
 
-  return res.json({ success: true, user, token: tokenStr, role: accessInfo.userRole });
+  return res.json({ success: true, user, token: jwtToken, role: accessInfo.userRole });
+});
+
+// POST /api/auth/set-password — Admin sets a password for a roster user
+app.post('/api/auth/set-password', async (req: Request, res: Response) => {
+  const authInfo = await getReqAccessInfo(req);
+  if (!authInfo.authenticated || authInfo.userRole !== 'Admin') {
+    return res.status(403).json({ error: 'Only Administrators can set user passwords.' });
+  }
+
+  const { email, newPassword } = req.body;
+  if (!email || typeof email !== 'string' || !newPassword || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Email and newPassword are required.' });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  }
+
+  const cleanEmail = email.trim().toLowerCase();
+  const entry = userAccessRoster.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (!entry) {
+    return res.status(404).json({ error: `User ${cleanEmail} not found in roster.` });
+  }
+
+  entry.passwordHash = await bcrypt.hash(newPassword, 12);
+  entry.mustChangePassword = false;
+  await persistPasswordHash(cleanEmail, entry.passwordHash);
+
+  console.log(`[Auth] Password set for ${cleanEmail} by Admin ${authInfo.email}`);
+  return res.json({ success: true, message: `Password updated for ${cleanEmail}.` });
+});
+
+// POST /api/auth/first-time-setup — Exchange setup OTP for a real admin password
+app.post('/api/auth/first-time-setup', async (req: Request, res: Response) => {
+  const { setupCode, newPassword } = req.body;
+  if (!setupCode || !newPassword || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Setup code and new password are required.' });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  }
+
+  const otpEntry = otpStore.get('__admin_setup__');
+  if (!otpEntry) {
+    return res.status(400).json({ error: 'No active setup session. Restart the server to get a new code.' });
+  }
+  if (Date.now() > otpEntry.expiresAt) {
+    otpStore.delete('__admin_setup__');
+    return res.status(400).json({ error: 'Setup code has expired. Restart the server to generate a new code.' });
+  }
+  if (otpEntry.attempts >= MAX_OTP_ATTEMPTS) {
+    otpStore.delete('__admin_setup__');
+    return res.status(429).json({ error: 'Too many failed attempts. Restart the server to generate a new code.' });
+  }
+  if (setupCode.trim().toUpperCase() !== otpEntry.code.toUpperCase()) {
+    otpEntry.attempts++;
+    const remaining = MAX_OTP_ATTEMPTS - otpEntry.attempts;
+    return res.status(401).json({ error: `Invalid setup code. ${remaining} attempt(s) remaining.` });
+  }
+
+  // Valid! Set the admin password.
+  const adminEntry = userAccessRoster.find((u) => u.email.toLowerCase() === 'ankidelta@gmail.com');
+  if (!adminEntry) return res.status(500).json({ error: 'Admin entry not found.' });
+
+  adminEntry.passwordHash = await bcrypt.hash(newPassword, 12);
+  await persistPasswordHash('ankidelta@gmail.com', adminEntry.passwordHash);
+  otpStore.delete('__admin_setup__');
+  setupOtpActive = false;
+
+  console.log('[Auth] ✅ Admin password set successfully via first-time setup OTP.');
+
+  // Auto-login the admin with signed JWT
+  const user = { email: 'ankidelta@gmail.com', name: 'Anki Delta', picture: 'https://api.dicebear.com/7.x/initials/svg?seed=AnkiDelta' };
+  const jwtToken = signJwtPayload({ direct_user: user }, 7);
+  res.clearCookie('logged_out', { sameSite: 'none', secure: true });
+  res.cookie('google_tokens', jwtToken, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === 'production',
+    sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+  return res.json({ success: true, message: 'Admin password set. You are now logged in.', token: jwtToken });
+});
+
+// GET /api/auth/setup-status — Whether first-time setup is needed
+app.get('/api/auth/setup-status', (_req: Request, res: Response) => {
+  res.json({ setupRequired: setupOtpActive });
+});
+
+// POST /api/auth/forgot-password — Send OTP to user's registered email
+app.post('/api/auth/forgot-password', async (req: Request, res: Response) => {
+  const { email } = req.body;
+  if (!email || typeof email !== 'string') {
+    return res.status(400).json({ error: 'Email is required.' });
+  }
+
+  const cleanEmail = email.trim().toLowerCase();
+  const entry = userAccessRoster.find((u) => u.email.toLowerCase() === cleanEmail);
+
+  // Always return success to prevent email enumeration
+  const safeResponse = { success: true, message: 'If this email is registered, an OTP has been sent.' };
+
+  if (!entry || entry.status !== 'Active') {
+    return res.json(safeResponse);
+  }
+
+  // Rate-limit: check if OTP was sent in last 60s
+  const existing = otpStore.get(cleanEmail);
+  if (existing && Date.now() < existing.expiresAt && (OTP_TTL_MS - (existing.expiresAt - Date.now())) < 60_000) {
+    return res.status(429).json({ error: 'Please wait 60 seconds before requesting another OTP.' });
+  }
+
+  const otp = generateOtp(6);
+  otpStore.set(cleanEmail, { code: otp, expiresAt: Date.now() + OTP_TTL_MS, attempts: 0, type: 'forgot-password' });
+
+  await sendOtpEmail(cleanEmail, otp, 'forgot-password');
+  return res.json(safeResponse);
+});
+
+// POST /api/auth/verify-forgot-otp — Verify OTP and reset password
+app.post('/api/auth/verify-forgot-otp', async (req: Request, res: Response) => {
+  const { email, otp, newPassword } = req.body;
+  if (!email || !otp || !newPassword || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Email, OTP, and new password are required.' });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+  }
+
+  const cleanEmail = email.trim().toLowerCase();
+  const otpEntry = otpStore.get(cleanEmail);
+
+  if (!otpEntry || otpEntry.type !== 'forgot-password') {
+    return res.status(400).json({ error: 'No active OTP for this email. Please request a new one.' });
+  }
+  if (Date.now() > otpEntry.expiresAt) {
+    otpStore.delete(cleanEmail);
+    return res.status(400).json({ error: 'OTP has expired. Please request a new one.', expired: true });
+  }
+  if (otpEntry.attempts >= MAX_OTP_ATTEMPTS) {
+    otpStore.delete(cleanEmail);
+    return res.status(429).json({ error: 'Too many failed attempts. Please request a new OTP.', locked: true });
+  }
+  if (otp.trim() !== otpEntry.code) {
+    otpEntry.attempts++;
+    const remaining = MAX_OTP_ATTEMPTS - otpEntry.attempts;
+    return res.status(401).json({ error: `Invalid OTP. ${remaining} attempt(s) remaining.`, remaining });
+  }
+
+  // Valid OTP — reset the password
+  const entry = userAccessRoster.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (!entry) return res.status(404).json({ error: 'User not found.' });
+
+  entry.passwordHash = await bcrypt.hash(newPassword, 12);
+  entry.mustChangePassword = false;
+  await persistPasswordHash(cleanEmail, entry.passwordHash);
+  otpStore.delete(cleanEmail);
+
+  console.log(`[Auth] Password reset via OTP for ${cleanEmail}`);
+  return res.json({ success: true, message: 'Password has been reset successfully. Please log in with your new password.' });
+});
+
+// POST /api/auth/change-password — Authenticated: change own password
+app.post('/api/auth/change-password', async (req: Request, res: Response) => {
+  const authInfo = await getReqAccessInfo(req);
+  if (!authInfo.authenticated || !authInfo.email) {
+    return res.status(401).json({ error: 'You must be logged in to change your password.' });
+  }
+
+  const { currentPassword, newPassword } = req.body;
+  if (!currentPassword || !newPassword || typeof newPassword !== 'string') {
+    return res.status(400).json({ error: 'Current password and new password are required.' });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+  }
+
+  const entry = userAccessRoster.find((u) => u.email.toLowerCase() === authInfo.email.toLowerCase());
+  if (!entry?.passwordHash) {
+    return res.status(400).json({ error: 'No password set for your account. Contact an Administrator.' });
+  }
+
+  const match = await bcrypt.compare(currentPassword, entry.passwordHash);
+  if (!match) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+
+  entry.passwordHash = await bcrypt.hash(newPassword, 12);
+  entry.mustChangePassword = false;
+  await persistPasswordHash(authInfo.email, entry.passwordHash);
+
+  console.log(`[Auth] Password changed by ${authInfo.email}`);
+  return res.json({ success: true, message: 'Password changed successfully.' });
+});
+
+// GET /setup — First-time admin setup browser page
+app.get('/setup', (_req: Request, res: Response) => {
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>FSS Admin Setup</title>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#020617;color:#f8fafc;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px}
+    .card{background:#0f172a;border:1px solid #1e293b;border-radius:20px;padding:40px;max-width:460px;width:100%;box-shadow:0 25px 50px rgba(0,0,0,0.7)}
+    .logo{display:flex;align-items:center;gap:12px;margin-bottom:28px}
+    .logo-badge{background:#4f46e5;color:#fff;font-weight:900;font-size:16px;padding:6px 14px;border-radius:8px;letter-spacing:0.05em}
+    h1{font-size:22px;font-weight:800;color:#f8fafc;margin-bottom:6px}
+    .subtitle{font-size:13px;color:#64748b;margin-bottom:28px;line-height:1.5}
+    .step-badge{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;color:#818cf8;background:rgba(79,70,229,0.1);border:1px solid rgba(79,70,229,0.25);border-radius:6px;padding:4px 10px;margin-bottom:20px;text-transform:uppercase;letter-spacing:0.08em}
+    label{display:block;font-size:11px;font-weight:700;color:#94a3b8;text-transform:uppercase;letter-spacing:0.08em;margin-bottom:6px}
+    input{width:100%;padding:11px 14px;background:#020617;border:1.5px solid #1e293b;border-radius:10px;color:#f8fafc;font-size:14px;margin-bottom:16px;outline:none;transition:border-color 0.2s}
+    input:focus{border-color:#6366f1;box-shadow:0 0 0 3px rgba(99,102,241,0.2)}
+    input[type=password]{font-family:monospace;letter-spacing:0.1em}
+    .btn{width:100%;padding:13px;background:linear-gradient(135deg,#4f46e5,#6366f1);color:#fff;border:none;border-radius:10px;font-size:15px;font-weight:700;cursor:pointer;transition:opacity 0.2s;margin-top:4px}
+    .btn:hover{opacity:0.9}
+    .btn:disabled{opacity:0.5;cursor:not-allowed}
+    .err{background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);color:#fca5a5;border-radius:10px;padding:12px 14px;font-size:13px;margin-bottom:16px;display:none}
+    .ok{background:rgba(34,197,94,0.1);border:1px solid rgba(34,197,94,0.3);color:#86efac;border-radius:10px;padding:12px 14px;font-size:13px;margin-bottom:16px;display:none}
+    .hint{font-size:12px;color:#475569;text-align:center;margin-top:16px;line-height:1.6}
+    .strength{height:4px;border-radius:2px;margin-top:-10px;margin-bottom:16px;background:#1e293b;overflow:hidden}
+    .strength-bar{height:100%;width:0;border-radius:2px;transition:width 0.3s,background 0.3s}
+    .strength-label{font-size:10px;color:#64748b;margin-bottom:12px}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="logo">
+      <span class="logo-badge">FSS</span>
+      <div>
+        <div style="font-size:14px;font-weight:700;color:#f8fafc">Fallend Survival Stars Squad</div>
+        <div style="font-size:11px;color:#64748b">Bug & Task Tracker</div>
+      </div>
+    </div>
+    <div id="setupSection">
+      <div class="step-badge">🔐 First-Time Admin Setup</div>
+      <h1>Set Your Admin Password</h1>
+      <p class="subtitle">A one-time setup code was printed in your server terminal. Enter it below along with your new admin password.</p>
+      <div id="err" class="err"></div>
+      <div id="ok" class="ok"></div>
+      <form id="setupForm" onsubmit="handleSetup(event)">
+        <label for="code">Setup Code (from terminal)</label>
+        <input type="text" id="code" placeholder="FSS-XXXX-XXXX" autocomplete="off" required style="font-family:monospace;text-transform:uppercase;letter-spacing:0.1em" />
+        <label for="pass">New Admin Password</label>
+        <input type="password" id="pass" placeholder="Minimum 8 characters" required oninput="checkStrength()" />
+        <div class="strength"><div class="strength-bar" id="sbar"></div></div>
+        <div class="strength-label" id="slabel"></div>
+        <label for="pass2">Confirm Password</label>
+        <input type="password" id="pass2" placeholder="Re-enter your password" required />
+        <button type="submit" class="btn" id="submitBtn">Set Password & Complete Setup</button>
+      </form>
+      <p class="hint">After setup, this page will no longer be accessible.<br>Keep your password safe — it cannot be recovered without email OTP.</p>
+    </div>
+    <div id="doneSection" style="display:none;text-align:center">
+      <div style="font-size:48px;margin-bottom:16px">✅</div>
+      <h1 style="margin-bottom:8px">Setup Complete!</h1>
+      <p style="color:#64748b;font-size:14px;margin-bottom:24px">Your admin account is secured. Redirecting to the app...</p>
+    </div>
+  </div>
+  <script>
+    function checkStrength() {
+      const p = document.getElementById('pass').value;
+      const bar = document.getElementById('sbar');
+      const lbl = document.getElementById('slabel');
+      let score = 0;
+      if (p.length >= 8) score++;
+      if (p.length >= 12) score++;
+      if (/[A-Z]/.test(p)) score++;
+      if (/[0-9]/.test(p)) score++;
+      if (/[^A-Za-z0-9]/.test(p)) score++;
+      const colors = ['#ef4444','#f97316','#eab308','#22c55e','#10b981'];
+      const labels = ['Weak','Fair','Good','Strong','Very Strong'];
+      bar.style.width = (score * 20) + '%';
+      bar.style.background = colors[score-1] || '#ef4444';
+      lbl.textContent = p.length ? labels[score-1] || 'Weak' : '';
+      lbl.style.color = colors[score-1] || '#ef4444';
+    }
+    async function handleSetup(e) {
+      e.preventDefault();
+      const code = document.getElementById('code').value.trim();
+      const pass = document.getElementById('pass').value;
+      const pass2 = document.getElementById('pass2').value;
+      const err = document.getElementById('err');
+      const ok = document.getElementById('ok');
+      const btn = document.getElementById('submitBtn');
+      err.style.display = 'none'; ok.style.display = 'none';
+      if (pass !== pass2) { err.textContent = 'Passwords do not match.'; err.style.display = 'block'; return; }
+      if (pass.length < 8) { err.textContent = 'Password must be at least 8 characters.'; err.style.display = 'block'; return; }
+      btn.disabled = true; btn.textContent = 'Setting up...';
+      try {
+        const res = await fetch('/api/auth/first-time-setup', {
+          method: 'POST',
+          headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({ setupCode: code, newPassword: pass })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Setup failed');
+        document.getElementById('setupSection').style.display = 'none';
+        document.getElementById('doneSection').style.display = 'block';
+        setTimeout(() => { window.location.href = '/'; }, 2500);
+      } catch(ex) {
+        err.textContent = ex.message;
+        err.style.display = 'block';
+        btn.disabled = false;
+        btn.textContent = 'Set Password & Complete Setup';
+      }
+    }
+    // Check if setup is still needed
+    fetch('/api/auth/setup-status').then(r=>r.json()).then(d=>{
+      if (!d.setupRequired) {
+        document.getElementById('setupSection').innerHTML = '<div style="text-align:center"><div style="font-size:48px;margin-bottom:16px">🔒</div><h1>Already Configured</h1><p style="color:#64748b;font-size:14px;margin-top:8px">Admin account is already set up.</p><a href="/" style="display:inline-block;margin-top:20px;padding:10px 24px;background:#4f46e5;color:white;text-decoration:none;border-radius:8px;font-weight:700">Go to App</a></div>';
+      }
+    });
+  </script>
+</body>
+</html>`;
+  res.send(html);
 });
 
 app.get('/api/auth/google', (req: Request, res: Response) => {
@@ -1394,40 +1986,53 @@ app.get('/api/auth/google', (req: Request, res: Response) => {
       <!DOCTYPE html>
       <html>
         <head>
-          <title>Google Authentication</title>
+          <title>FSS Team Sign In</title>
           <meta name="viewport" content="width=device-width, initial-scale=1">
           <style>
             body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f172a; color: #f8fafc; padding: 2rem; text-align: center; }
             .card { background: #1e293b; border: 1px solid #334155; border-radius: 12px; padding: 2rem; max-width: 420px; margin: 2rem auto; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
             h2 { color: #38bdf8; margin-top: 0; }
             p { color: #94a3b8; font-size: 0.9rem; line-height: 1.5; }
-            input { width: 100%; padding: 10px; margin: 12px 0; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; }
-            button { background: #0284c7; color: white; border: none; padding: 10px 18px; border-radius: 6px; cursor: pointer; font-weight: 600; width: 100%; }
-            button:hover { background: #0369a1; }
-            .err { color: #f87171; font-size: 0.85rem; margin-top: 10px; display: none; }
+            label { display: block; text-align: left; font-size: 0.75rem; color: #94a3b8; font-weight: 600; margin-bottom: 4px; text-transform: uppercase; letter-spacing: 0.05em; }
+            input { width: 100%; padding: 10px; margin-bottom: 14px; border-radius: 6px; border: 1px solid #475569; background: #0f172a; color: white; box-sizing: border-box; font-size: 0.9rem; }
+            input:focus { outline: none; border-color: #6366f1; box-shadow: 0 0 0 2px rgba(99,102,241,0.3); }
+            button { background: #4f46e5; color: white; border: none; padding: 11px 18px; border-radius: 6px; cursor: pointer; font-weight: 700; width: 100%; font-size: 0.95rem; margin-top: 4px; }
+            button:hover { background: #4338ca; }
+            .err { color: #f87171; font-size: 0.85rem; margin-top: 10px; display: none; padding: 10px; background: rgba(239,68,68,0.1); border-radius: 6px; border: 1px solid rgba(239,68,68,0.3); }
+            .notice { color: #a5b4fc; font-size: 0.78rem; margin-top: 14px; }
           </style>
         </head>
         <body>
           <div class="card">
-            <h2>Sign in with Gmail</h2>
-            <p>Enter your authorized Gmail address to sign in:</p>
+            <h2>🔒 FSS Team Sign In</h2>
+            <p>Enter your authorized email and password to access the workspace.</p>
             <form onsubmit="handleLogin(event)">
-              <input type="email" id="email" placeholder="you@gmail.com" required value="ankidelta@gmail.com" />
-              <button type="submit">Complete Sign In</button>
+              <label for="email">Email Address</label>
+              <input type="email" id="email" placeholder="your@email.com" required autocomplete="email" />
+              <label for="password">Password</label>
+              <input type="password" id="password" placeholder="Enter your password" required autocomplete="current-password" />
+              <button type="submit" id="submitBtn">Sign In & Access Workspace</button>
             </form>
             <div id="err" class="err"></div>
+            <p class="notice">Access is restricted to authorized team members only.</p>
           </div>
           <script>
             async function handleLogin(e) {
               e.preventDefault();
               const email = document.getElementById('email').value;
+              const password = document.getElementById('password').value;
               const errEl = document.getElementById('err');
+              const btn = document.getElementById('submitBtn');
               errEl.style.display = 'none';
-              const res = await fetch('/api/auth/gmail-login', {
+              btn.textContent = 'Verifying...';
+              btn.disabled = true;
+              const res = await fetch('/api/auth/login', {
                 method: 'POST',
                 headers: {'Content-Type': 'application/json'},
-                body: JSON.stringify({ email })
+                body: JSON.stringify({ email, password })
               });
+              btn.textContent = 'Sign In & Access Workspace';
+              btn.disabled = false;
               const data = await res.json().catch(() => ({}));
               if (res.ok) {
                 if (window.opener) {
@@ -1542,29 +2147,13 @@ app.get('/api/auth/callback', async (req: Request, res: Response) => {
 
 app.get('/api/auth/status', async (req: Request, res: Response) => {
   const tokens = getTokensFromReq(req);
-  const isExplicitlyLoggedOut = req.cookies?.logged_out === 'true' || req.headers['x-logged-out'] === 'true';
 
+  // Production: no auto-login — unauthenticated visitors get a clean 200 with authenticated:false
   if (!tokens) {
-    if (isExplicitlyLoggedOut) {
-      return res.json({
-        authenticated: false,
-        isAuthorized: false,
-        userRole: 'Unauthorized',
-        hasOauthConfig: Boolean(OAUTH_CLIENT_ID && OAUTH_CLIENT_SECRET),
-      });
-    }
-
-    // Default to Administrator session for instant preview landing page access
-    const adminUser = {
-      email: 'ankidelta@gmail.com',
-      name: 'Anki Delta (Admin)',
-      picture: 'https://api.dicebear.com/7.x/initials/svg?seed=AnkiDelta',
-    };
     return res.json({
-      authenticated: true,
-      isAuthorized: true,
-      userRole: 'Admin',
-      user: adminUser,
+      authenticated: false,
+      isAuthorized: false,
+      userRole: 'Unauthorized',
       hasOauthConfig: Boolean(OAUTH_CLIENT_ID && OAUTH_CLIENT_SECRET),
     });
   }
@@ -1707,6 +2296,34 @@ app.post('/api/users/request-access', async (req: Request, res: Response) => {
   }
 
   res.json({ success: true, message: 'Access request submitted to Admin' });
+});
+
+// Public registration endpoint — no auth token required (anyone can submit an access request)
+app.post('/api/users/request-access-public', async (req: Request, res: Response) => {
+  const { email, name, role, notes } = req.body;
+  if (!email || typeof email !== 'string' || !name || typeof name !== 'string') {
+    return res.status(400).json({ error: 'Email and name are required.' });
+  }
+
+  const cleanEmail = email.trim().toLowerCase();
+  const validRoles = ['Admin', 'Lead', 'Dev', 'Design', 'Art', 'UIUX', 'Back-end', 'Unity', 'Testing'];
+  const requestedRole = validRoles.includes(role) ? role : 'Dev';
+
+  let entry = userAccessRoster.find((u) => u.email.toLowerCase() === cleanEmail);
+  if (!entry) {
+    entry = {
+      email: cleanEmail,
+      role: requestedRole as any,
+      status: 'Pending',
+      addedAt: new Date().toISOString(),
+      notes: notes || `Access requested by ${name}`,
+    };
+    userAccessRoster.push(entry);
+    await persistUserRosterToFirestore(entry);
+  }
+
+  console.log(`[Auth] Public access request received for ${cleanEmail} (${requestedRole})`);
+  res.json({ success: true, message: 'Access request submitted. An Administrator will review and set your password.' });
 });
 
 app.post('/api/users/revoke', async (req: Request, res: Response) => {
@@ -2777,6 +3394,16 @@ async function startServer() {
   // Load state asynchronously without blocking server boot
   loadStateFromFirestore()
     .then(async () => {
+      // Ensure admin has a password: load from hash file, env var, or generate first-time OTP
+      await ensureAdminPassword();
+      // Also load all other users' hashes from the hash file
+      const hashFile = loadHashFile();
+      for (const entry of userAccessRoster) {
+        if (!entry.passwordHash && hashFile[entry.email.toLowerCase()]) {
+          entry.passwordHash = hashFile[entry.email.toLowerCase()];
+        }
+      }
+
       // After state is loaded, check if today's backup already exists
       const alreadyBacked = await todayBackupExists();
       if (!alreadyBacked) {

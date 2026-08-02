@@ -4,19 +4,17 @@ import {
   Lock,
   Mail,
   User,
-  Sparkles,
   ArrowRight,
   ShieldAlert,
   KeyRound,
   UserPlus,
   LogIn,
   CheckCircle2,
-  Users,
-  Building2,
-  HelpCircle,
-  Zap,
+  Eye,
+  EyeOff,
 } from 'lucide-react';
-import { directGmailLogin, requestUserAccess } from '../services/api';
+import { loginWithPassword, requestUserAccess } from '../services/api';
+import { ForgotPasswordModal } from './ForgotPasswordModal';
 
 interface AccessGateViewProps {
   onLoginSuccess: () => void;
@@ -28,12 +26,15 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
   onLaunchOAuthPopup,
 }) => {
   const [activeTab, setActiveTab] = useState<'login' | 'register'>('login');
+  const [showForgotPassword, setShowForgotPassword] = useState(false);
   
   // Login Form State
   const [loginEmail, setLoginEmail] = useState('');
-  const [loginName, setLoginName] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const [loginNoPassword, setLoginNoPassword] = useState(false);
 
   // Register Form State
   const [regName, setRegName] = useState('');
@@ -44,36 +45,18 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
   const [regSuccessMsg, setRegSuccessMsg] = useState('');
   const [regError, setRegError] = useState('');
 
-  // Quick preset account sign in
-  const handleQuickPresetLogin = async (email: string, name: string) => {
-    setIsLoggingIn(true);
-    setLoginError('');
-    try {
-      const res = await directGmailLogin(email, name);
-      if (res.notAuthorized) {
-        setLoginError(res.error || 'Access Denied: Email not registered on authorized roster.');
-      } else {
-        onLoginSuccess();
-      }
-    } catch (err: any) {
-      setLoginError(err.message || 'Login failed.');
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  // Direct Gmail Login submit
+  // Direct Email + Password Login submit
   const handleDirectSignIn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!loginEmail.trim()) return;
+    if (!loginEmail.trim() || !loginPassword) return;
     setIsLoggingIn(true);
     setLoginError('');
+    setLoginNoPassword(false);
     try {
-      const res = await directGmailLogin(loginEmail.trim(), loginName.trim() || undefined);
-      if (res.notAuthorized) {
-        setLoginError(res.error || 'Access Denied: Email not registered on authorized roster.');
-        // Trigger auth reload so user transitions to UnauthorizedAccessView if pending
-        onLoginSuccess();
+      const res = await loginWithPassword(loginEmail.trim(), loginPassword);
+      if (res.noPasswordSet) {
+        setLoginNoPassword(true);
+        setLoginError(res.error || 'No password has been set for this account. Contact an Administrator.');
         return;
       }
       onLoginSuccess();
@@ -87,23 +70,26 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
   // Registration Request submit
   const handleRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!regEmail.trim()) return;
+    if (!regEmail.trim() || !regName.trim()) return;
     setIsRegistering(true);
     setRegError('');
     setRegSuccessMsg('');
 
     try {
-      // First sign in with the email to establish session token
-      await directGmailLogin(regEmail.trim(), regName.trim() || undefined);
-      // Submit registration request
-      const note = `Requested Role: ${regRole}. ${regReason.trim() ? 'Note: ' + regReason.trim() : ''}`;
-      await requestUserAccess(note);
+      // Submit a Pending access request — no login token needed
+      const note = `Requested Role: ${regRole}. ${regReason.trim() ? 'Note: ' + regReason.trim() : ''} Name: ${regName.trim()}`;
+      // We call the request-access endpoint without a session (server will create a Pending entry)
+      const res = await fetch('/api/users/request-access-public', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: regEmail.trim(), name: regName.trim(), role: regRole, notes: note }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Failed to submit registration');
 
       setRegSuccessMsg(
-        `Registration request for ${regEmail} (${regRole} Role) submitted successfully! System Administrator (ankidelta@gmail.com) has been notified for approval.`
+        `Registration request for ${regEmail} (${regRole} Role) submitted. The System Administrator will review your request and set your password.`
       );
-      // Reload auth state to move to user pending gate
-      onLoginSuccess();
     } catch (err: any) {
       setRegError(err.message || 'Failed to submit registration request. Please try again.');
     } finally {
@@ -199,99 +185,20 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
           {/* ================= TAB 1: LOGIN PAGE ================= */}
           {activeTab === 'login' && (
             <div className="space-y-5 animate-in fade-in duration-200">
-              
-              {/* Quick Role Switcher Presets */}
-              <div className="space-y-2">
-                <label className="text-[11px] font-bold text-slate-400 uppercase tracking-wider flex items-center justify-between">
-                  <span>Quick Instant Login Presets</span>
-                  <span className="text-[10px] text-indigo-400 font-normal">Click to Sign In</span>
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    onClick={() => handleQuickPresetLogin('ankidelta@gmail.com', 'Anki Delta')}
-                    disabled={isLoggingIn}
-                    type="button"
-                    className="p-2.5 bg-slate-950 hover:bg-indigo-950/50 border border-slate-800 hover:border-indigo-500/50 rounded-xl text-left transition-all group"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white group-hover:text-indigo-300">
-                        System Admin
-                      </span>
-                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
-                        Admin
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 font-mono truncate mt-0.5">
-                      ankidelta@gmail.com
-                    </p>
-                  </button>
-
-                  <button
-                    onClick={() => handleQuickPresetLogin('sarah.connor@fss.dev', 'Sarah Connor')}
-                    disabled={isLoggingIn}
-                    type="button"
-                    className="p-2.5 bg-slate-950 hover:bg-indigo-950/50 border border-slate-800 hover:border-indigo-500/50 rounded-xl text-left transition-all group"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white group-hover:text-indigo-300">
-                        Sarah Connor
-                      </span>
-                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
-                        Lead
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 font-mono truncate mt-0.5">
-                      sarah.connor@fss.dev
-                    </p>
-                  </button>
-
-                  <button
-                    onClick={() => handleQuickPresetLogin('david.miller@fss.dev', 'David Miller')}
-                    disabled={isLoggingIn}
-                    type="button"
-                    className="p-2.5 bg-slate-950 hover:bg-indigo-950/50 border border-slate-800 hover:border-indigo-500/50 rounded-xl text-left transition-all group"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white group-hover:text-indigo-300">
-                        David Miller
-                      </span>
-                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30">
-                        Back-end
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 font-mono truncate mt-0.5">
-                      david.miller@fss.dev
-                    </p>
-                  </button>
-
-                  <button
-                    onClick={() => handleQuickPresetLogin('elena.rostova@fss.dev', 'Elena Rostova')}
-                    disabled={isLoggingIn}
-                    type="button"
-                    className="p-2.5 bg-slate-950 hover:bg-indigo-950/50 border border-slate-800 hover:border-indigo-500/50 rounded-xl text-left transition-all group"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white group-hover:text-indigo-300">
-                        Elena Rostova
-                      </span>
-                      <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                        Tester QA
-                      </span>
-                    </div>
-                    <p className="text-[10px] text-slate-500 font-mono truncate mt-0.5">
-                      elena.rostova@fss.dev
-                    </p>
-                  </button>
-                </div>
-              </div>
 
               {loginError && (
-                <div className="p-3.5 bg-rose-950/90 border border-rose-800 rounded-xl text-xs text-rose-200 space-y-1">
-                  <p className="font-bold text-rose-300 flex items-center gap-1.5">
-                    <ShieldAlert className="w-4 h-4 text-rose-400" />
-                    <span>Login Notice</span>
+                <div className={`p-3.5 rounded-xl text-xs space-y-1 border ${
+                  loginNoPassword
+                    ? 'bg-amber-950/90 border-amber-700 text-amber-200'
+                    : 'bg-rose-950/90 border-rose-800 text-rose-200'
+                }`}>
+                  <p className={`font-bold flex items-center gap-1.5 ${
+                    loginNoPassword ? 'text-amber-300' : 'text-rose-300'
+                  }`}>
+                    <ShieldAlert className="w-4 h-4" />
+                    <span>{loginNoPassword ? 'Password Not Set' : 'Login Failed'}</span>
                   </p>
-                  <p className="text-rose-200/90 leading-relaxed">{loginError}</p>
+                  <p className="leading-relaxed">{loginError}</p>
                 </div>
               )}
 
@@ -308,15 +215,15 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
               <div className="relative flex items-center justify-center my-2">
                 <div className="border-t border-slate-800 w-full" />
                 <span className="bg-slate-900 px-3 text-[10px] text-slate-500 font-semibold uppercase tracking-wider">
-                  Or Sign In with Email
+                  Or Sign In with Email & Password
                 </span>
               </div>
 
-              {/* Direct Email Form */}
+              {/* Email + Password Form */}
               <form onSubmit={handleDirectSignIn} className="space-y-3">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
-                    Gmail or Member Email
+                    Email Address
                   </label>
                   <div className="relative">
                     <Mail className="absolute left-3.5 top-3 h-4 w-4 text-slate-500" />
@@ -325,7 +232,8 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
                       required
                       value={loginEmail}
                       onChange={(e) => setLoginEmail(e.target.value)}
-                      placeholder="ankidelta@gmail.com"
+                      placeholder="your@email.com"
+                      autoComplete="email"
                       className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700/80 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all font-mono"
                     />
                   </div>
@@ -333,17 +241,27 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
 
                 <div>
                   <label className="block text-[11px] font-bold text-slate-300 uppercase tracking-wider mb-1">
-                    Display Name (Optional)
+                    Password
                   </label>
                   <div className="relative">
-                    <User className="absolute left-3.5 top-3 h-4 w-4 text-slate-500" />
+                    <Lock className="absolute left-3.5 top-3 h-4 w-4 text-slate-500" />
                     <input
-                      type="text"
-                      value={loginName}
-                      onChange={(e) => setLoginName(e.target.value)}
-                      placeholder="e.g. Lead Developer"
-                      className="w-full pl-10 pr-4 py-2.5 bg-slate-950 border border-slate-700/80 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
+                      type={showPassword ? 'text' : 'password'}
+                      required
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                      placeholder="Enter your password"
+                      autoComplete="current-password"
+                      className="w-full pl-10 pr-10 py-2.5 bg-slate-950 border border-slate-700/80 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition-all"
                     />
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword(!showPassword)}
+                      className="absolute right-3 top-2.5 text-slate-500 hover:text-slate-300 transition-colors"
+                      tabIndex={-1}
+                    >
+                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
                   </div>
                 </div>
 
@@ -352,9 +270,19 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
                   disabled={isLoggingIn}
                   className="w-full py-3 px-4 bg-gradient-to-r from-indigo-600 to-indigo-500 hover:from-indigo-500 hover:to-indigo-400 text-white font-bold text-xs sm:text-sm rounded-xl shadow-lg transition-all flex items-center justify-center gap-2 disabled:opacity-50"
                 >
-                  <span>{isLoggingIn ? 'Verifying Authorization...' : 'Sign In & Access Workspace'}</span>
+                  <span>{isLoggingIn ? 'Verifying...' : 'Sign In & Access Workspace'}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
+
+                <div className="text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowForgotPassword(true)}
+                    className="text-xs text-indigo-400 hover:text-indigo-300 transition-colors"
+                  >
+                    Forgot your password?
+                  </button>
+                </div>
               </form>
 
             </div>
@@ -496,6 +424,17 @@ export const AccessGateView: React.FC<AccessGateViewProps> = ({
         Fallend Survival Stars Squad &copy; {new Date().getFullYear()} &bull; Strictly Private Team Pipeline
       </footer>
 
+      {/* Forgot Password Modal */}
+      <ForgotPasswordModal
+        isOpen={showForgotPassword}
+        onClose={() => setShowForgotPassword(false)}
+        onSuccess={() => {
+          setShowForgotPassword(false);
+          setLoginPassword('');
+        }}
+      />
     </div>
   );
 };
+
+export default AccessGateView;

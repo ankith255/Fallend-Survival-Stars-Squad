@@ -28,6 +28,9 @@ yarn-error.log*
 .env.*
 !.env.example
 
+# Password hash file — bcrypt hashes only, but still private
+passwords.local.json
+
 # Firebase sensitive config — contains API keys
 # Use .env.example to document required keys for team members
 firebase-applet-config.json

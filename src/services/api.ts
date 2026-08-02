@@ -41,22 +41,22 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
   }
 }
 
-export async function directGmailLogin(email: string, name?: string): Promise<{ success: boolean; user?: any; notAuthorized?: boolean; error?: string }> {
+export async function loginWithPassword(email: string, password: string): Promise<{ success: boolean; user?: any; notAuthorized?: boolean; noPasswordSet?: boolean; error?: string }> {
   try {
     try {
       document.cookie = 'logged_out=; expires=Thu, 01 Jan 1970 00:00:00 UTC; path=/;';
     } catch {}
-    const res = await authFetch('/api/auth/gmail-login', {
+    const res = await authFetch('/api/auth/login', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email, name }),
+      body: JSON.stringify({ email, password }),
     });
     const data = await parseJsonResponse(res);
     if (!res.ok) {
-      if (data.notAuthorized) {
-        return { success: false, notAuthorized: true, error: data.error };
+      if (data.noPasswordSet) {
+        return { success: false, noPasswordSet: true, error: data.error };
       }
-      throw new Error(data.error || 'Gmail sign in failed. Please check your credentials or network connection.');
+      throw new Error(data.error || 'Login failed. Please check your credentials.');
     }
     if (data.token) {
       try {
@@ -65,9 +65,12 @@ export async function directGmailLogin(email: string, name?: string): Promise<{ 
     }
     return data;
   } catch (err: any) {
-    throw new Error(err.message || 'Gmail sign in failed');
+    throw new Error(err.message || 'Login failed');
   }
 }
+
+// Keep backward-compat alias for any remaining internal callers
+export const directGmailLogin = loginWithPassword;
 
 export async function logoutUser(): Promise<boolean> {
   try {
@@ -254,6 +257,56 @@ export async function revokeUserAccess(email: string): Promise<{ success: boolea
   if (!res.ok) {
     throw new Error(data.error || 'Failed to revoke user access');
   }
+  return data;
+}
+
+export async function setUserPassword(email: string, newPassword: string): Promise<{ success: boolean; message: string }> {
+  const res = await authFetch('/api/auth/set-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, newPassword }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) {
+    throw new Error(data.error || 'Failed to set password');
+  }
+  return data;
+}
+
+export async function forgotPassword(email: string): Promise<{ success: boolean; message: string }> {
+  const res = await fetch('/api/auth/forgot-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || 'Failed to send OTP');
+  return data;
+}
+
+export async function verifyForgotOtp(
+  email: string,
+  otp: string,
+  newPassword: string
+): Promise<{ success: boolean; message: string; expired?: boolean; locked?: boolean; remaining?: number }> {
+  const res = await fetch('/api/auth/verify-forgot-otp', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email, otp, newPassword }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw Object.assign(new Error(data.error || 'OTP verification failed'), data);
+  return data;
+}
+
+export async function changePassword(currentPassword: string, newPassword: string): Promise<{ success: boolean; message: string }> {
+  const res = await authFetch('/api/auth/change-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ currentPassword, newPassword }),
+  });
+  const data = await parseJsonResponse(res);
+  if (!res.ok) throw new Error(data.error || 'Failed to change password');
   return data;
 }
 

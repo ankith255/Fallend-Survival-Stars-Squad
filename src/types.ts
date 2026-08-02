@@ -93,6 +93,9 @@ export interface UserAccessEntry {
   addedBy?: string;
   addedAt?: string;
   notes?: string;
+  passwordHash?: string;       // bcrypt hash — never exposed to client
+  phone?: string;              // E.164 format e.g. +919876543210 (for SMS OTP)
+  mustChangePassword?: boolean; // true = force password change on next login
 }
 
 export interface SheetValidationIssue {
